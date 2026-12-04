@@ -41,25 +41,23 @@ from telegram.ext import (
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8740346244:AAEKm2W1B1zJaIy4ighlKERqtxPqEqKNcLI")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5064633880"))
 PLATFORM = os.getenv("PLATFORM", "instagram").lower()         # instagram | tiktok
 CHECK_INTERVAL = float(os.getenv("CHECK_INTERVAL", "300"))  # seconds between cycles
 CONCURRENCY = int(os.getenv("CONCURRENCY", "25"))          # parallel checks
-RETRIES = int(os.getenv("RETRIES", "6"))                   # tries per check, each on a fresh proxy IP
+RETRIES = 1  # Do not retry blocked requests through other proxies
 TZ = ZoneInfo(os.getenv("BOT_TZ", "UTC"))                  # e.g. Asia/Amman
 DB_PATH = os.getenv("DB_PATH", "monitor.db")
 # Built-in rotating residential proxy (Proxy-Cheap) - no proxies.txt needed
-PROXY_URL = os.getenv(
-    "PROXY_URL", "http://GLtWVrL4EqUKEud:fSoF4fRqAwzHw05@thehub.proxy-cheap.com:8080"
-)
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
 # Optional proxy LIST (used instead of the rotating proxy above when provided).
 # Put them in the PROXY_LIST variable (one per line or comma-separated) or in a
 # proxies.txt file next to the script. Accepted formats per line:
 #   ip:port | ip:port:user:pass | user:pass@ip:port | http://user:pass@ip:port
 # For plain ip:port lines, PROXY_USER / PROXY_PASS are added automatically.
 PROXY_LIST = os.getenv("PROXY_LIST", "")
-PROXY_FILE = os.getenv("PROXY_FILE", "proxies.txt")
+PROXY_FILE = os.getenv("PROXY_FILE", "")
 PROXY_USER = os.getenv("PROXY_USER", "")
 PROXY_PASS = os.getenv("PROXY_PASS", "")
 # Telegram connects DIRECTLY (no proxy). Only the account checks use the proxy.
@@ -244,7 +242,7 @@ def load_proxies():
     raw = []
     if PROXY_LIST.strip():
         raw += re.split(r"[\n,;]+", PROXY_LIST)
-    if os.path.exists(PROXY_FILE):
+    if PROXY_FILE and os.path.isfile(PROXY_FILE):
         with open(PROXY_FILE) as f:
             raw += f.read().splitlines()
     return [p for p in (parse_proxy(x) for x in raw) if p]
@@ -252,20 +250,21 @@ def load_proxies():
 
 def build_clients():
     global _rotation, PROXY_COUNT
-    proxies = load_proxies()
-    rotating = not proxies
-    if rotating:
-        proxies = [PROXY_URL]  # built-in rotating proxy
+    proxies = [PROXY_URL] if PROXY_URL else load_proxies()
+    if not proxies:
+        raise RuntimeError("Set PROXY_URL or an explicit proxy list in Railway")
+    rotating = False
     for p in proxies:
         CLIENTS.append(
             httpx.AsyncClient(
                 proxy=p,
-                timeout=httpx.Timeout(30.0, connect=20.0),
+                timeout=httpx.Timeout(10.0, connect=5.0),
+                trust_env=False,
                 follow_redirects=True,
                 headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
-                # rotating gateway: no keep-alive so each request gets a fresh IP
+                # Reuse connections for ordinary network requests
                 limits=httpx.Limits(
-                    max_connections=100, max_keepalive_connections=0 if rotating else 20
+                    max_connections=20, max_keepalive_connections=10
                 ),
             )
         )
@@ -278,7 +277,7 @@ def build_clients():
 async def check_tiktok(client: httpx.AsyncClient, user: str):
     r = await client.get(f"https://www.tiktok.com/@{user}")
     if r.status_code == 404:
-        return BANNED, None
+        return UNKNOWN, None
     if r.status_code != 200:
         return UNKNOWN, None  # 403/429 etc = we are blocked, NOT a ban
     m = re.search(
@@ -294,7 +293,7 @@ async def check_tiktok(client: httpx.AsyncClient, user: str):
     if code == 10222:  # private account still exists
         return VALID, False
     if code in (10202, 10221):  # not found / banned
-        return BANNED, None
+        return UNKNOWN, None
     return UNKNOWN, None
 
 
@@ -312,37 +311,31 @@ IG_HEADERS = {
 
 
 async def check_instagram(client: httpx.AsyncClient, user: str):
-    last = None
-    for url in IG_ENDPOINTS:  # if one endpoint is blocked, try the next on the same IP
-        r = await client.get(url.format(u=user), headers=IG_HEADERS)
-        last = r.status_code
-        if r.status_code == 404:
-            return BANNED, None
-        if r.status_code == 200:
-            try:
-                u = r.json().get("data", {}).get("user")
-            except ValueError:
-                continue  # HTML (login wall) instead of JSON
-            return (VALID, bool(u.get("is_verified"))) if u else (BANNED, None)
-    log.warning("instagram check @%s -> HTTP %s (blocked/rate-limited?)", user, last)
-    return UNKNOWN, None
+    r = await client.get(IG_ENDPOINTS[0].format(u=user), headers=IG_HEADERS)
+    if r.status_code != 200:
+        log.warning("Instagram check returned HTTP %s; status unknown", r.status_code)
+        return UNKNOWN, None
+    try:
+        payload = r.json()
+        data = payload.get("data")
+        u = data.get("user") if isinstance(data, dict) else None
+    except (ValueError, AttributeError):
+        return UNKNOWN, None
+    if not isinstance(u, dict) or not u.get("username"):
+        return UNKNOWN, None
+    return VALID, u.get("is_verified")
 
 
 CHECKERS = {"tiktok": check_tiktok, "instagram": check_instagram}
 
 
 async def fetch_status(user: str):
-    """Check an account. Retries on a fresh rotating-proxy IP when blocked (429/403/etc)."""
-    for attempt in range(max(1, RETRIES)):
-        client = next(_rotation)
-        try:
-            res = await CHECKERS[PLATFORM](client, user)
-            if res[0] != UNKNOWN:
-                return res
-        except (httpx.HTTPError, ValueError, KeyError, AttributeError) as e:
-            log.warning("check @%s failed: %s: %s", user, type(e).__name__, str(e)[:150])
-        await asyncio.sleep(0.4 * (attempt + 1))  # short backoff, next try = new IP
-    return UNKNOWN, None
+    """Bound the request duration and treat access errors as unknown."""
+    try:
+        return await asyncio.wait_for(CHECKERS[PLATFORM](CLIENTS[0], user), timeout=15)
+    except (asyncio.TimeoutError, httpx.HTTPError, ValueError, KeyError, AttributeError) as e:
+        log.warning("Account check failed: %s", type(e).__name__)
+        return UNKNOWN, None
 
 
 def matches(mode: str, status: str, verified) -> bool:
@@ -755,35 +748,15 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin only: show proxy IPs and how each platform endpoint responds."""
+    """Admin-only neutral connectivity test, without exposing credentials."""
     if update.effective_user.id != ADMIN_ID:
         return
-    client = CLIENTS[0]
-    out = [f"<b>Diagnostics</b> (platform: {PLATFORM}, proxies: {PROXY_COUNT})"]
-    for i in range(2):
-        try:
-            r = await client.get("https://ipv4.icanhazip.com")
-            out.append(f"Exit IP #{i + 1}: <code>{r.text.strip()[:40]}</code> (HTTP {r.status_code})")
-        except Exception as e:
-            out.append(f"❌ Proxy failed: <code>{type(e).__name__}: {str(e)[:120]}</code>")
-            break
-    if PLATFORM == "instagram":
-        tests = [(u.split("/api")[0].replace("https://", ""), u.format(u="instagram")) for u in IG_ENDPOINTS]
-        hdrs = IG_HEADERS
-    else:
-        tests = [("tiktok.com", "https://www.tiktok.com/@tiktok")]
-        hdrs = {"User-Agent": UA}
-    for name, url in tests:
-        codes = []
-        for _ in range(3):
-            try:
-                r = await client.get(url, headers=hdrs)
-                codes.append(str(r.status_code))
-            except Exception as e:
-                codes.append(type(e).__name__)
-        out.append(f"{name}: {', '.join(codes)}")
-    out.append("\n200 = works, 429 = rate-limited, 401/403 = blocked, 407 = proxy login wrong")
-    await update.message.reply_text("\n".join(out)[:4000], parse_mode=ParseMode.HTML)
+    await update.message.reply_text("Testing configured proxy connectivity...")
+    try:
+        r = await asyncio.wait_for(CLIENTS[0].get("https://ipv4.icanhazip.com"), timeout=15)
+        await update.message.reply_text(f"Proxy test: HTTP {r.status_code}\nExit IP: {r.text.strip()[:45]}")
+    except (asyncio.TimeoutError, httpx.HTTPError) as e:
+        await update.message.reply_text(f"Proxy test failed: {type(e).__name__}. Check Railway variables and deployment logs.")
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -919,6 +892,8 @@ async def post_shutdown(app: Application):
 
 
 def main():
+    if not BOT_TOKEN:
+        raise SystemExit("Set BOT_TOKEN in Railway variables")
     if PLATFORM not in CHECKERS:
         raise SystemExit(f"PLATFORM must be one of {list(CHECKERS)}")
     init_db()
