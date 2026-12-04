@@ -260,7 +260,7 @@ def build_clients():
         CLIENTS.append(
             httpx.AsyncClient(
                 proxy=p,
-                timeout=httpx.Timeout(12.0, connect=6.0),
+                timeout=httpx.Timeout(30.0, connect=20.0),
                 follow_redirects=True,
                 headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
                 # rotating gateway: no keep-alive so each request gets a fresh IP
@@ -298,17 +298,33 @@ async def check_tiktok(client: httpx.AsyncClient, user: str):
     return UNKNOWN, None
 
 
+IG_ENDPOINTS = [
+    "https://i.instagram.com/api/v1/users/web_profile_info/?username={u}",
+    "https://www.instagram.com/api/v1/users/web_profile_info/?username={u}",
+]
+IG_HEADERS = {
+    "x-ig-app-id": "936619743392459",
+    "User-Agent": UA,
+    "Accept": "*/*",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": "https://www.instagram.com/",
+}
+
+
 async def check_instagram(client: httpx.AsyncClient, user: str):
-    r = await client.get(
-        f"https://i.instagram.com/api/v1/users/web_profile_info/?username={user}",
-        headers={"x-ig-app-id": "936619743392459", "User-Agent": UA},
-    )
-    if r.status_code == 404:
-        return BANNED, None
-    if r.status_code == 200:
-        u = r.json().get("data", {}).get("user")
-        return (VALID, bool(u.get("is_verified"))) if u else (BANNED, None)
-    log.warning("instagram check @%s -> HTTP %s (blocked/rate-limited?)", user, r.status_code)
+    last = None
+    for url in IG_ENDPOINTS:  # if one endpoint is blocked, try the next on the same IP
+        r = await client.get(url.format(u=user), headers=IG_HEADERS)
+        last = r.status_code
+        if r.status_code == 404:
+            return BANNED, None
+        if r.status_code == 200:
+            try:
+                u = r.json().get("data", {}).get("user")
+            except ValueError:
+                continue  # HTML (login wall) instead of JSON
+            return (VALID, bool(u.get("is_verified"))) if u else (BANNED, None)
+    log.warning("instagram check @%s -> HTTP %s (blocked/rate-limited?)", user, last)
     return UNKNOWN, None
 
 
@@ -739,28 +755,34 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin only: show why checks are failing (proxy IP + Instagram/TikTok response)."""
+    """Admin only: show proxy IPs and how each platform endpoint responds."""
     if update.effective_user.id != ADMIN_ID:
         return
     client = CLIENTS[0]
-    out = [f"<b>Diagnostics</b> (platform: {PLATFORM})"]
-    try:
-        r = await client.get("https://ipv4.icanhazip.com")
-        out.append(f"Proxy exit IP: <code>{r.text.strip()[:60]}</code> (HTTP {r.status_code})")
-    except Exception as e:
-        out.append(f"❌ Proxy failed: <code>{type(e).__name__}: {str(e)[:150]}</code>")
-    try:
-        if PLATFORM == "instagram":
-            r = await client.get(
-                "https://i.instagram.com/api/v1/users/web_profile_info/?username=instagram",
-                headers={"x-ig-app-id": "936619743392459", "User-Agent": UA},
-            )
-        else:
-            r = await client.get("https://www.tiktok.com/@tiktok")
-        out.append(f"{PLATFORM} test: HTTP <b>{r.status_code}</b>")
-        out.append(f"<code>{r.text[:120].replace('<', '&lt;')}</code>")
-    except Exception as e:
-        out.append(f"❌ {PLATFORM} request failed: <code>{type(e).__name__}: {str(e)[:150]}</code>")
+    out = [f"<b>Diagnostics</b> (platform: {PLATFORM}, proxies: {PROXY_COUNT})"]
+    for i in range(2):
+        try:
+            r = await client.get("https://ipv4.icanhazip.com")
+            out.append(f"Exit IP #{i + 1}: <code>{r.text.strip()[:40]}</code> (HTTP {r.status_code})")
+        except Exception as e:
+            out.append(f"❌ Proxy failed: <code>{type(e).__name__}: {str(e)[:120]}</code>")
+            break
+    if PLATFORM == "instagram":
+        tests = [(u.split("/api")[0].replace("https://", ""), u.format(u="instagram")) for u in IG_ENDPOINTS]
+        hdrs = IG_HEADERS
+    else:
+        tests = [("tiktok.com", "https://www.tiktok.com/@tiktok")]
+        hdrs = {"User-Agent": UA}
+    for name, url in tests:
+        codes = []
+        for _ in range(3):
+            try:
+                r = await client.get(url, headers=hdrs)
+                codes.append(str(r.status_code))
+            except Exception as e:
+                codes.append(type(e).__name__)
+        out.append(f"{name}: {', '.join(codes)}")
+    out.append("\n200 = works, 429 = rate-limited, 401/403 = blocked, 407 = proxy login wrong")
     await update.message.reply_text("\n".join(out)[:4000], parse_mode=ParseMode.HTML)
 
 
