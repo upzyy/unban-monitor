@@ -262,6 +262,7 @@ async def check_instagram(client: httpx.AsyncClient, user: str):
     if r.status_code == 200:
         u = r.json().get("data", {}).get("user")
         return (VALID, bool(u.get("is_verified"))) if u else (BANNED, None)
+    log.warning("instagram check @%s -> HTTP %s (blocked/rate-limited?)", user, r.status_code)
     return UNKNOWN, None
 
 
@@ -272,7 +273,8 @@ async def fetch_status(user: str):
     client = next(_rotation)
     try:
         return await CHECKERS[PLATFORM](client, user)
-    except (httpx.HTTPError, ValueError, KeyError, AttributeError):
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError) as e:
+        log.warning("check @%s failed: %s: %s", user, type(e).__name__, str(e)[:150])
         return UNKNOWN, None
 
 
@@ -685,6 +687,32 @@ async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(res, parse_mode=ParseMode.HTML)
 
 
+async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin only: show why checks are failing (proxy IP + Instagram/TikTok response)."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+    client = CLIENTS[0]
+    out = [f"<b>Diagnostics</b> (platform: {PLATFORM})"]
+    try:
+        r = await client.get("https://ipv4.webshare.io/")
+        out.append(f"Proxy exit IP: <code>{r.text.strip()[:60]}</code> (HTTP {r.status_code})")
+    except Exception as e:
+        out.append(f"❌ Proxy failed: <code>{type(e).__name__}: {str(e)[:150]}</code>")
+    try:
+        if PLATFORM == "instagram":
+            r = await client.get(
+                "https://i.instagram.com/api/v1/users/web_profile_info/?username=instagram",
+                headers={"x-ig-app-id": "936619743392459", "User-Agent": UA},
+            )
+        else:
+            r = await client.get("https://www.tiktok.com/@tiktok")
+        out.append(f"{PLATFORM} test: HTTP <b>{r.status_code}</b>")
+        out.append(f"<code>{r.text[:120].replace('<', '&lt;')}</code>")
+    except Exception as e:
+        out.append(f"❌ {PLATFORM} request failed: <code>{type(e).__name__}: {str(e)[:150]}</code>")
+    await update.message.reply_text("\n".join(out)[:4000], parse_mode=ParseMode.HTML)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid, d, ud = q.from_user.id, q.data, context.user_data
@@ -838,6 +866,7 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
+    app.add_handler(CommandHandler("diag", cmd_diag))
     app.add_handler(CommandHandler(list(CMD_MODE), cmd_watch))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.ANIMATION | filters.Document.GIF, on_gif))
