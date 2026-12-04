@@ -44,14 +44,24 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8740346244:AAEKm2W1B1zJaIy4ighlKERqtxPqEqKNcLI")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "5064633880"))
 PLATFORM = os.getenv("PLATFORM", "instagram").lower()         # instagram | tiktok
-CHECK_INTERVAL = float(os.getenv("CHECK_INTERVAL", "30"))  # seconds between cycles
+CHECK_INTERVAL = float(os.getenv("CHECK_INTERVAL", "300"))  # seconds between cycles
 CONCURRENCY = int(os.getenv("CONCURRENCY", "25"))          # parallel checks
+RETRIES = int(os.getenv("RETRIES", "6"))                   # tries per check, each on a fresh proxy IP
 TZ = ZoneInfo(os.getenv("BOT_TZ", "UTC"))                  # e.g. Asia/Amman
 DB_PATH = os.getenv("DB_PATH", "monitor.db")
-# Built-in rotating proxy (Webshare) - no proxies.txt needed
+# Built-in rotating residential proxy (Proxy-Cheap) - no proxies.txt needed
 PROXY_URL = os.getenv(
-    "PROXY_URL", "http://efqjjzic-rotate:pn9z58mwxc5n@p.webshare.io:80/"
+    "PROXY_URL", "http://GLtWVrL4EqUKEud:fSoF4fRqAwzHw05@thehub.proxy-cheap.com:8080"
 )
+# Optional proxy LIST (used instead of the rotating proxy above when provided).
+# Put them in the PROXY_LIST variable (one per line or comma-separated) or in a
+# proxies.txt file next to the script. Accepted formats per line:
+#   ip:port | ip:port:user:pass | user:pass@ip:port | http://user:pass@ip:port
+# For plain ip:port lines, PROXY_USER / PROXY_PASS are added automatically.
+PROXY_LIST = os.getenv("PROXY_LIST", "")
+PROXY_FILE = os.getenv("PROXY_FILE", "proxies.txt")
+PROXY_USER = os.getenv("PROXY_USER", "")
+PROXY_PASS = os.getenv("PROXY_PASS", "")
 # Telegram connects DIRECTLY (no proxy). Only the account checks use the proxy.
 # To route Telegram through a proxy anyway, set the TG_PROXY environment variable.
 _tg = os.getenv("TG_PROXY", "")
@@ -211,22 +221,58 @@ PROXY_COUNT = 0
 _rotation = None
 
 
+def parse_proxy(line: str):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    if "://" in line:
+        return line
+    if "@" in line:
+        return "http://" + line
+    parts = line.split(":")
+    if len(parts) == 2:                      # ip:port
+        host, port = parts
+        auth = f"{PROXY_USER}:{PROXY_PASS}@" if PROXY_USER else ""
+        return f"http://{auth}{host}:{port}"
+    if len(parts) == 4:                      # ip:port:user:pass
+        host, port, user, pw = parts
+        return f"http://{user}:{pw}@{host}:{port}"
+    return None
+
+
+def load_proxies():
+    raw = []
+    if PROXY_LIST.strip():
+        raw += re.split(r"[\n,;]+", PROXY_LIST)
+    if os.path.exists(PROXY_FILE):
+        with open(PROXY_FILE) as f:
+            raw += f.read().splitlines()
+    return [p for p in (parse_proxy(x) for x in raw) if p]
+
+
 def build_clients():
     global _rotation, PROXY_COUNT
-    # One client through the rotating proxy. Keep-alive is disabled so every
-    # request opens a fresh connection and therefore gets a fresh exit IP.
-    CLIENTS.append(
-        httpx.AsyncClient(
-            proxy=PROXY_URL,
-            timeout=httpx.Timeout(12.0, connect=6.0),
-            follow_redirects=True,
-            headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=0),
+    proxies = load_proxies()
+    rotating = not proxies
+    if rotating:
+        proxies = [PROXY_URL]  # built-in rotating proxy
+    for p in proxies:
+        CLIENTS.append(
+            httpx.AsyncClient(
+                proxy=p,
+                timeout=httpx.Timeout(12.0, connect=6.0),
+                follow_redirects=True,
+                headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                # rotating gateway: no keep-alive so each request gets a fresh IP
+                limits=httpx.Limits(
+                    max_connections=100, max_keepalive_connections=0 if rotating else 20
+                ),
+            )
         )
-    )
-    PROXY_COUNT = 1
+    PROXY_COUNT = len(proxies)
     _rotation = itertools.cycle(CLIENTS)
-    log.info("HTTP client ready (rotating proxy)")
+    log.info("HTTP clients ready: %d proxy(ies) (%s)", len(proxies),
+             "rotating gateway" if rotating else "static list")
 
 
 async def check_tiktok(client: httpx.AsyncClient, user: str):
@@ -270,12 +316,17 @@ CHECKERS = {"tiktok": check_tiktok, "instagram": check_instagram}
 
 
 async def fetch_status(user: str):
-    client = next(_rotation)
-    try:
-        return await CHECKERS[PLATFORM](client, user)
-    except (httpx.HTTPError, ValueError, KeyError, AttributeError) as e:
-        log.warning("check @%s failed: %s: %s", user, type(e).__name__, str(e)[:150])
-        return UNKNOWN, None
+    """Check an account. Retries on a fresh rotating-proxy IP when blocked (429/403/etc)."""
+    for attempt in range(max(1, RETRIES)):
+        client = next(_rotation)
+        try:
+            res = await CHECKERS[PLATFORM](client, user)
+            if res[0] != UNKNOWN:
+                return res
+        except (httpx.HTTPError, ValueError, KeyError, AttributeError) as e:
+            log.warning("check @%s failed: %s: %s", user, type(e).__name__, str(e)[:150])
+        await asyncio.sleep(0.4 * (attempt + 1))  # short backoff, next try = new IP
+    return UNKNOWN, None
 
 
 def matches(mode: str, status: str, verified) -> bool:
@@ -565,7 +616,7 @@ def admin_stats_text():
     for mode in MODES:
         c = db.execute("SELECT COUNT(*) c FROM watches WHERE mode=?", (mode,)).fetchone()["c"]
         out.append(f"{LIST_LABEL[mode]}: {c}")
-    out.append(f"\nPlatform: {PLATFORM} | interval {CHECK_INTERVAL:g}s | proxy: rotating")
+    out.append(f"\nPlatform: {PLATFORM} | interval {CHECK_INTERVAL:g}s | proxies: {PROXY_COUNT}")
     return "\n".join(out)
 
 
@@ -694,7 +745,7 @@ async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE):
     client = CLIENTS[0]
     out = [f"<b>Diagnostics</b> (platform: {PLATFORM})"]
     try:
-        r = await client.get("https://ipv4.webshare.io/")
+        r = await client.get("https://ipv4.icanhazip.com")
         out.append(f"Proxy exit IP: <code>{r.text.strip()[:60]}</code> (HTTP {r.status_code})")
     except Exception as e:
         out.append(f"❌ Proxy failed: <code>{type(e).__name__}: {str(e)[:150]}</code>")
