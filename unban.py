@@ -72,7 +72,23 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # --------------------------------------------------------------------------- #
 # Database
 # --------------------------------------------------------------------------- #
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+def _open_db():
+    global DB_PATH
+    folder = os.path.dirname(DB_PATH)
+    try:
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        return sqlite3.connect(DB_PATH, check_same_thread=False)
+    except (OSError, sqlite3.OperationalError):
+        logging.warning(
+            "Cannot use DB_PATH=%s - falling back to ./monitor.db "
+            "(data will be lost on redeploy unless a volume is mounted)", DB_PATH,
+        )
+        DB_PATH = "monitor.db"
+        return sqlite3.connect(DB_PATH, check_same_thread=False)
+
+
+db = _open_db()
 db.row_factory = sqlite3.Row
 
 
